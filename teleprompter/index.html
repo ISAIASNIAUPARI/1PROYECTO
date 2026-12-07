@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0b0b">
+<title>Teleprompter</title>
+<style>
+  *{box-sizing:border-box}
+  [hidden]{display:none!important}
+  html,body{margin:0;height:100%;background:#0b0b0b;color:#fff;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+  button,.btn{font:inherit;color:#fff;background:#262626;border:0;border-radius:12px;padding:12px 14px;cursor:pointer;text-decoration:none;text-align:center;display:block}
+  button:active,.btn:active{transform:scale(.97)}
+  .primary{background:#e53935;font-weight:600;padding:16px}
+  .view{display:none;position:fixed;inset:0}
+  .view.active{display:flex;flex-direction:column}
+
+  /* Pantalla 1: guion */
+  #setup{padding:16px;gap:12px}
+  #setup h1,#result h1{margin:4px 0 0;font-size:20px}
+  #script{flex:1;width:100%;resize:none;border:1px solid #333;border-radius:12px;background:#161616;color:#fff;font-size:18px;line-height:1.5;padding:14px;font-family:inherit}
+  #err{color:#ff8a80;margin:0;min-height:1em;font-size:14px}
+
+  /* Pantalla 2: grabación + teleprompter */
+  #rec{background:#000}
+  #cam{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+  #prompt{position:absolute;left:0;right:0;top:0;height:60vh;background:linear-gradient(rgba(0,0,0,.72),rgba(0,0,0,.45))}
+  #text{position:absolute;inset:0;overflow:hidden}
+  #inner{padding:30vh 18px 60vh;font-size:var(--fs,26px);line-height:1.5;text-align:center;white-space:pre-wrap;font-weight:500;text-shadow:0 1px 3px #000}
+  #line{position:absolute;left:0;right:0;top:30vh;height:2px;background:#e53935;opacity:.85;pointer-events:none}
+  #timer{position:absolute;top:12px;left:12px;background:rgba(0,0,0,.55);padding:6px 10px;border-radius:999px;color:#ff5252;font-variant-numeric:tabular-nums;font-weight:600}
+  #bar{position:absolute;left:0;right:0;bottom:0;padding:12px;padding-bottom:calc(12px + env(safe-area-inset-bottom));background:linear-gradient(transparent,rgba(0,0,0,.85));display:flex;flex-direction:column;gap:10px}
+  .ctl{display:flex;gap:8px;align-items:center;justify-content:space-between}
+  .ctl button{padding:10px 12px;min-width:48px}
+  #spd{font-variant-numeric:tabular-nums;min-width:80px;text-align:center;font-size:14px;color:#ccc}
+  #btnRec{background:#e53935;font-weight:700;padding:16px;font-size:16px}
+  #btnRec.on{background:#fff;color:#e53935}
+
+  /* Pantalla 3: resultado */
+  #result{padding:16px;gap:12px}
+  #vid{width:100%;max-height:60vh;background:#000;border-radius:12px}
+  #result .btn{padding:14px}
+</style>
+</head>
+<body>
+
+<section id="setup" class="view active">
+  <h1>Teleprompter</h1>
+  <textarea id="script" placeholder="Pega aquí tu guion…"></textarea>
+  <p id="err"></p>
+  <button id="btnCam" class="primary">Abrir cámara</button>
+</section>
+
+<section id="rec" class="view">
+  <video id="cam" playsinline muted autoplay></video>
+  <div id="prompt">
+    <div id="text"><div id="inner"></div></div>
+    <div id="line"></div>
+  </div>
+  <div id="timer" hidden>● 00:00</div>
+  <div id="bar">
+    <div class="ctl">
+      <button id="btnExit" title="Salir">✕</button>
+      <button id="btnReset" title="Volver al inicio">↺</button>
+      <button id="btnPlay" title="Pausar / reanudar guion">▶</button>
+      <button id="btnFontDown" title="Letra más pequeña">A−</button>
+      <button id="btnFontUp" title="Letra más grande">A+</button>
+    </div>
+    <div class="ctl">
+      <button id="btnSlow" title="Más lento">−</button>
+      <span id="spd"></span>
+      <button id="btnFast" title="Más rápido">+</button>
+    </div>
+    <button id="btnRec">● GRABAR</button>
+  </div>
+</section>
+
+<section id="result" class="view">
+  <h1>Grabación lista</h1>
+  <video id="vid" controls playsinline></video>
+  <a id="dl" class="btn primary" download>Descargar</a>
+  <button id="btnAgain">Otra toma</button>
+  <button id="btnHome">Volver al guion</button>
+</section>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const KEY = 'teleprompter-script';
+
+  const scriptEl = $('script');
+  scriptEl.value = localStorage.getItem(KEY) || '';
+  scriptEl.addEventListener('input', () => localStorage.setItem(KEY, scriptEl.value));
+
+  let stream = null, recorder = null, chunks = [], resultUrl = null, wakeLock = null;
+  let running = false, pos = 0, last = 0;
+  let speed = 30, fontSize = 26;
+  let timerStart = 0, timerId = null;
+
+  const show = id => document.querySelectorAll('.view').forEach(s => s.classList.toggle('active', s.id === id));
+  const fmt = s => String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+  const recording = () => recorder && recorder.state === 'recording';
+
+  function applyFont() {
+    document.documentElement.style.setProperty('--fs', fontSize + 'px');
+  }
+  function applySpeed() {
+    $('spd').textContent = speed + ' px/s';
+  }
+
+  // ---- Teleprompter ----
+  function setRunning(v) {
+    if (v === running) return;
+    running = v;
+    $('btnPlay').textContent = v ? '⏸' : '▶';
+    last = 0;
+    if (v) requestAnimationFrame(tick);
+  }
+  function tick(t) {
+    if (!running) return;
+    if (last) pos += speed * (t - last) / 1000;
+    last = t;
+    const el = $('text');
+    const max = el.scrollHeight - el.clientHeight;
+    if (pos >= max) { pos = max; el.scrollTop = pos; setRunning(false); return; }
+    el.scrollTop = pos;
+    requestAnimationFrame(tick);
+  }
+  function resetScroll() {
+    pos = 0;
+    $('text').scrollTop = 0;
+  }
+
+  // ---- Cámara ----
+  async function openCamera() {
+    $('err').textContent = '';
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 1920 }, height: { ideal: 1080 } },
+        audio: true
+      });
+    } catch (e) {
+      $('err').textContent = 'No se pudo abrir la cámara o el micrófono (' + e.message + '). Revisa los permisos del navegador.';
+      return;
+    }
+    $('cam').srcObject = stream;
+    $('inner').textContent = scriptEl.value.trim() || '(Sin guion: vuelve y pega tu texto)';
+    show('rec');
+    $('cam').play().catch(() => {});
+    resetScroll();
+    setRunning(false);
+    applyFont();
+    applySpeed();
+  }
+  function stopCamera() {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    stream = null;
+    $('cam').srcObject = null;
+  }
+
+  // ---- Grabación ----
+  function pickMime() {
+    if (!window.MediaRecorder) return '';
+    const candidatos = ['video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+    return candidatos.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  }
+  async function keepAwake() {
+    try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+  }
+  function releaseWake() {
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  }
+  function startRec() {
+    const mime = pickMime();
+    const opts = { videoBitsPerSecond: 4000000, audioBitsPerSecond: 128000 };
+    if (mime) opts.mimeType = mime;
+    try {
+      recorder = new MediaRecorder(stream, opts);
+    } catch (e) {
+      $('err').textContent = 'Este navegador no puede grabar con esta configuración: ' + e.message;
+      return;
+    }
+    chunks = [];
+    recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+    recorder.onstop = finish;
+    recorder.start(1000);
+
+    resetScroll();
+    setRunning(true);
+    $('btnRec').textContent = '■ PARAR';
+    $('btnRec').classList.add('on');
+    $('timer').hidden = false;
+    timerStart = Date.now();
+    timerId = setInterval(() => { $('timer').textContent = '● ' + fmt((Date.now() - timerStart) / 1000); }, 250);
+    keepAwake();
+  }
+  function stopRec() {
+    setRunning(false);
+    if (recording()) recorder.stop();
+  }
+  function finish() {
+    clearInterval(timerId);
+    $('timer').hidden = true;
+    $('btnRec').textContent = '● GRABAR';
+    $('btnRec').classList.remove('on');
+    releaseWake();
+
+    const type = recorder.mimeType || 'video/webm';
+    const blob = new Blob(chunks, { type });
+    chunks = [];
+    if (!blob.size) {
+      $('err').textContent = 'La grabación salió vacía. Intenta de nuevo.';
+      show('rec');
+      return;
+    }
+    if (resultUrl) URL.revokeObjectURL(resultUrl);
+    resultUrl = URL.createObjectURL(blob);
+    const ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    $('vid').src = resultUrl;
+    $('dl').href = resultUrl;
+    $('dl').download = 'grabacion-' + stamp + '.' + ext;
+    show('result');
+  }
+
+  // ---- Eventos ----
+  $('btnCam').addEventListener('click', openCamera);
+  $('btnRec').addEventListener('click', () => recording() ? stopRec() : startRec());
+  $('btnPlay').addEventListener('click', () => setRunning(!running));
+  $('prompt').addEventListener('click', () => setRunning(!running));
+  $('btnReset').addEventListener('click', () => { setRunning(false); resetScroll(); });
+  $('btnFontUp').addEventListener('click', () => { fontSize = Math.min(64, fontSize + 2); applyFont(); });
+  $('btnFontDown').addEventListener('click', () => { fontSize = Math.max(14, fontSize - 2); applyFont(); });
+  $('btnFast').addEventListener('click', () => { speed = Math.min(150, speed + 5); applySpeed(); });
+  $('btnSlow').addEventListener('click', () => { speed = Math.max(5, speed - 5); applySpeed(); });
+  $('btnExit').addEventListener('click', () => {
+    if (recording()) return;
+    setRunning(false);
+    stopCamera();
+    show('setup');
+  });
+  $('btnAgain').addEventListener('click', () => { resetScroll(); setRunning(false); show('rec'); });
+  $('btnHome').addEventListener('click', () => { stopCamera(); show('setup'); });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && recording()) keepAwake();
+  });
+  window.addEventListener('beforeunload', e => {
+    if (recording()) { e.preventDefault(); e.returnValue = ''; }
+  });
+})();
+</script>
+</body>
+</html>
