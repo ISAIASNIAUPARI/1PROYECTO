@@ -80,7 +80,9 @@
 <section id="result" class="view">
   <h1>Grabación lista</h1>
   <video id="vid" controls playsinline></video>
+  <p id="dur" style="margin:0;color:#ccc;font-size:14px"></p>
   <a id="dl" class="btn primary" download>Descargar</a>
+  <button id="btnShare" hidden>Compartir</button>
   <button id="btnAgain">Otra toma</button>
   <button id="btnHome">Volver al guion</button>
 </section>
@@ -98,6 +100,7 @@
   let running = false, pos = 0, last = 0;
   let speed = 30, fontSize = 26;
   let timerStart = 0, timerId = null;
+  let lastFile = null;
 
   const show = id => document.querySelectorAll('.view').forEach(s => s.classList.toggle('active', s.id === id));
   const fmt = s => String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(Math.floor(s % 60)).padStart(2, '0');
@@ -250,9 +253,14 @@
     resultUrl = URL.createObjectURL(blob);
     const ext = type.includes('mp4') ? 'mp4' : 'webm';
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    const name = 'grabacion-' + stamp + '.' + ext;
     $('vid').src = resultUrl;
     $('dl').href = resultUrl;
-    $('dl').download = 'grabacion-' + stamp + '.' + ext;
+    $('dl').download = name;
+    // Archivo para compartir (Web Share API con archivos)
+    lastFile = new File([blob], name, { type: type.split(';')[0] });
+    $('btnShare').hidden = !(navigator.canShare && navigator.canShare({ files: [lastFile] }));
+    $('dur').textContent = 'Duración grabada: ' + fmt((Date.now() - timerStart) / 1000) + ' · Formato: ' + ext.toUpperCase();
     show('result');
   }
 
@@ -276,6 +284,9 @@
     setRunning(false);
     stopCamera();
     show('setup');
+  });
+  $('btnShare').addEventListener('click', () => {
+    if (lastFile) navigator.share({ files: [lastFile], title: 'Grabación' }).catch(() => {});
   });
   $('btnAgain').addEventListener('click', () => { resetScroll(); setRunning(false); show('rec'); });
   $('btnHome').addEventListener('click', () => { stopCamera(); show('setup'); });
