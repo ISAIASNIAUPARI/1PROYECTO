@@ -35,6 +35,7 @@
   #spd{font-variant-numeric:tabular-nums;min-width:80px;text-align:center;font-size:14px;color:#ccc}
   #btnRec{background:#e53935;font-weight:700;padding:16px;font-size:16px}
   #btnRec.on{background:#fff;color:#e53935}
+  #count{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:160px;font-weight:800;color:#fff;background:rgba(0,0,0,.35);text-shadow:0 4px 16px #000;z-index:5;pointer-events:none}
 
   /* Pantalla 3: resultado */
   #result{padding:16px;gap:12px}
@@ -73,6 +74,7 @@
     </div>
     <button id="btnRec">● GRABAR</button>
   </div>
+  <div id="count" hidden></div>
 </section>
 
 <section id="result" class="view">
@@ -170,7 +172,39 @@
   function releaseWake() {
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   }
+  // ---- Cuenta regresiva de 5 s antes de grabar ----
+  let countdownId = null;
+  function uiIdle() {
+    $('btnRec').textContent = '● GRABAR';
+    $('btnRec').classList.remove('on');
+  }
   function startRec() {
+    if (countdownId || recording()) return;
+    $('err').textContent = '';
+    setRunning(false);
+    resetScroll();
+    $('btnRec').textContent = '■ CANCELAR';
+    $('btnRec').classList.add('on');
+    let n = 5;
+    $('count').textContent = n;
+    $('count').hidden = false;
+    countdownId = setInterval(() => {
+      n--;
+      if (n > 0) { $('count').textContent = n; return; }
+      clearInterval(countdownId);
+      countdownId = null;
+      $('count').hidden = true;
+      beginRecording();
+    }, 1000);
+  }
+  function cancelCountdown() {
+    clearInterval(countdownId);
+    countdownId = null;
+    $('count').hidden = true;
+    uiIdle();
+  }
+  // Arranca la grabación y el guion en el mismo instante.
+  function beginRecording() {
     const mime = pickMime();
     const opts = { videoBitsPerSecond: 4000000, audioBitsPerSecond: 128000 };
     if (mime) opts.mimeType = mime;
@@ -178,6 +212,7 @@
       recorder = new MediaRecorder(stream, opts);
     } catch (e) {
       $('err').textContent = 'Este navegador no puede grabar con esta configuración: ' + e.message;
+      uiIdle();
       return;
     }
     chunks = [];
@@ -185,10 +220,8 @@
     recorder.onstop = finish;
     recorder.start(1000);
 
-    resetScroll();
     setRunning(true);
     $('btnRec').textContent = '■ PARAR';
-    $('btnRec').classList.add('on');
     $('timer').hidden = false;
     timerStart = Date.now();
     timerId = setInterval(() => { $('timer').textContent = '● ' + fmt((Date.now() - timerStart) / 1000); }, 250);
@@ -225,7 +258,11 @@
 
   // ---- Eventos ----
   $('btnCam').addEventListener('click', openCamera);
-  $('btnRec').addEventListener('click', () => recording() ? stopRec() : startRec());
+  $('btnRec').addEventListener('click', () => {
+    if (countdownId) cancelCountdown();
+    else if (recording()) stopRec();
+    else startRec();
+  });
   $('btnPlay').addEventListener('click', () => setRunning(!running));
   $('prompt').addEventListener('click', () => setRunning(!running));
   $('btnReset').addEventListener('click', () => { setRunning(false); resetScroll(); });
@@ -235,6 +272,7 @@
   $('btnSlow').addEventListener('click', () => { speed = Math.max(5, speed - 5); applySpeed(); });
   $('btnExit').addEventListener('click', () => {
     if (recording()) return;
+    if (countdownId) cancelCountdown();
     setRunning(false);
     stopCamera();
     show('setup');
