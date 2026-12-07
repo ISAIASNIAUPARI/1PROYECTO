@@ -50,6 +50,7 @@
   <textarea id="script" placeholder="Pega aquí tu guion…"></textarea>
   <p id="err"></p>
   <button id="btnCam" class="primary">Abrir cámara</button>
+  <button id="btnLast" hidden>Ver última grabación</button>
 </section>
 
 <section id="rec" class="view">
@@ -101,6 +102,7 @@
   let speed = 30, fontSize = 26;
   let timerStart = 0, timerId = null;
   let lastFile = null;
+  let savedTake = null;
 
   const show = id => document.querySelectorAll('.view').forEach(s => s.classList.toggle('active', s.id === id));
   const fmt = s => String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(Math.floor(s % 60)).padStart(2, '0');
@@ -234,7 +236,7 @@
     setRunning(false);
     if (recording()) recorder.stop();
   }
-  function finish() {
+  async function finish() {
     clearInterval(timerId);
     $('timer').hidden = true;
     $('btnRec').textContent = '● GRABAR';
@@ -249,19 +251,58 @@
       show('rec');
       return;
     }
-    if (resultUrl) URL.revokeObjectURL(resultUrl);
-    resultUrl = URL.createObjectURL(blob);
     const ext = type.includes('mp4') ? 'mp4' : 'webm';
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-    const name = 'grabacion-' + stamp + '.' + ext;
+    const take = { blob, name: 'grabacion-' + stamp + '.' + ext, ext, dur: fmt((Date.now() - timerStart) / 1000) };
+    try {
+      await saveTake(take);
+      savedTake = take;
+      $('btnLast').hidden = false;
+    } catch (e) { /* si no se puede guardar, la toma igual se muestra en esta pantalla */ }
+    showResult(take);
+  }
+  function showResult(take) {
+    if (resultUrl) URL.revokeObjectURL(resultUrl);
+    resultUrl = URL.createObjectURL(take.blob);
     $('vid').src = resultUrl;
     $('dl').href = resultUrl;
-    $('dl').download = name;
+    $('dl').download = take.name;
     // Archivo para compartir (Web Share API con archivos)
-    lastFile = new File([blob], name, { type: type.split(';')[0] });
+    lastFile = new File([take.blob], take.name, { type: take.blob.type.split(';')[0] });
     $('btnShare').hidden = !(navigator.canShare && navigator.canShare({ files: [lastFile] }));
-    $('dur').textContent = 'Duración grabada: ' + fmt((Date.now() - timerStart) / 1000) + ' · Formato: ' + ext.toUpperCase();
+    $('dur').textContent = 'Duración grabada: ' + take.dur + ' · Formato: ' + take.ext.toUpperCase();
     show('result');
+  }
+
+  // ---- Guardar la última toma (sobrevive a recargar la página) ----
+  const DB_NAME = 'teleprompter', STORE = 'takes';
+  function openDb() {
+    return new Promise((res, rej) => {
+      const r = indexedDB.open(DB_NAME, 1);
+      r.onupgradeneeded = () => r.result.createObjectStore(STORE);
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+  }
+  async function saveTake(take) {
+    const db = await openDb();
+    await new Promise((res, rej) => {
+      const tx = db.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).put(take, 'last');
+      tx.oncomplete = res;
+      tx.onerror = () => rej(tx.error);
+    });
+    db.close();
+  }
+  async function loadTake() {
+    const db = await openDb();
+    const take = await new Promise((res, rej) => {
+      const q = db.transaction(STORE, 'readonly').objectStore(STORE).get('last');
+      q.onsuccess = () => res(q.result || null);
+      q.onerror = () => rej(q.error);
+    });
+    db.close();
+    return take;
   }
 
   // ---- Eventos ----
@@ -288,7 +329,21 @@
   $('btnShare').addEventListener('click', () => {
     if (lastFile) navigator.share({ files: [lastFile], title: 'Grabación' }).catch(() => {});
   });
-  $('btnAgain').addEventListener('click', () => { resetScroll(); setRunning(false); show('rec'); });
+  $('btnAgain').addEventListener('click', () => {
+    resetScroll();
+    setRunning(false);
+    if (stream) show('rec');
+    else openCamera().then(() => { if (!stream) alert($('err').textContent); });
+  });
+  $('btnLast').addEventListener('click', () => { if (savedTake) showResult(savedTake); });
+
+  // Al abrir la página: si hay una toma guardada, volver a mostrarla.
+  loadTake().then(t => {
+    if (!t) return;
+    savedTake = t;
+    $('btnLast').hidden = false;
+    showResult(t);
+  }).catch(() => {});
   $('btnHome').addEventListener('click', () => { stopCamera(); show('setup'); });
 
   document.addEventListener('visibilitychange', () => {
